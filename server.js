@@ -2,6 +2,12 @@ const express = require("express")
 const http = require("http")
 const { Server } = require("socket.io")
 const cors = require("cors")
+const { createClient } = require("@supabase/supabase-js")
+
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_KEY
+)
 
 const app = express()
 app.use(cors({
@@ -51,23 +57,42 @@ const io = new Server(server, {
 const waiting = { visible: null, hidden: null }
 
 // Per-device (not per-account, since there are no logins yet) face-visibility history.
-// Lives in memory for now, so it resets on server restarts/redeploys.
-const deviceStats = new Map() // deviceId -> { pool, hiddenStreak, visibleStreak }
-
+// Saved in Supabase now, so it survives server restarts/redeploys instead of resetting.
 const HIDDEN_STREAK_TO_ENTER = 5   // connections hiding face in a row before moving to the hidden pool
 const VISIBLE_STREAK_TO_RETURN = 12 // connections showing face in a row before moving back to visible
 
-function getPool(deviceId) {
-  const stats = deviceStats.get(deviceId)
-  return stats ? stats.pool : "visible"
+async function getPool(deviceId) {
+  if (!deviceId) return "visible"
+  const { data, error } = await supabase
+    .from("device_stats")
+    .select("pool")
+    .eq("device_id", deviceId)
+    .maybeSingle()
+  if (error) console.error("getPool error:", error.message)
+  return data?.pool || "visible"
+}
+
+async function getStats(deviceId) {
+  const { data, error } = await supabase
+    .from("device_stats")
+    .select("*")
+    .eq("device_id", deviceId)
+    .maybeSingle()
+  if (error) console.error("getStats error:", error.message)
+  return data || { device_id: deviceId, pool: "visible", hidden_streak: 0, visible_streak: 0 }
+}
+
+async function saveStats(stats) {
+  const { error } = await supabase.from("device_stats").upsert(stats)
+  if (error) console.error("saveStats error:", error.message)
 }
 
 io.on("connection", (socket) => {
   console.log("User connected:", socket.id)
 
-  socket.on("findStranger", ({ deviceId } = {}) => {
+  socket.on("findStranger", async ({ deviceId } = {}) => {
     socket.deviceId = deviceId
-    const pool = getPool(deviceId)
+    const pool = await getPool(deviceId)
     const candidate = waiting[pool]
     if (candidate && candidate.id !== socket.id) {
       waiting[pool] = null
@@ -93,26 +118,26 @@ io.on("connection", (socket) => {
     socket.to(room).emit("message", { text })
   })
 
-  socket.on("callEnded", ({ deviceId, faceVisible }) => {
+  socket.on("callEnded", async ({ deviceId, faceVisible }) => {
     if (!deviceId) return
-    const stats = deviceStats.get(deviceId) || { pool: "visible", hiddenStreak: 0, visibleStreak: 0 }
+    const stats = await getStats(deviceId)
     if (faceVisible) {
-      stats.visibleStreak += 1
-      stats.hiddenStreak = 0
-      if (stats.pool === "hidden" && stats.visibleStreak >= VISIBLE_STREAK_TO_RETURN) {
+      stats.visible_streak += 1
+      stats.hidden_streak = 0
+      if (stats.pool === "hidden" && stats.visible_streak >= VISIBLE_STREAK_TO_RETURN) {
         stats.pool = "visible"
-        stats.visibleStreak = 0
+        stats.visible_streak = 0
       }
     } else {
-      stats.hiddenStreak += 1
-      stats.visibleStreak = 0
-      if (stats.pool === "visible" && stats.hiddenStreak >= HIDDEN_STREAK_TO_ENTER) {
+      stats.hidden_streak += 1
+      stats.visible_streak = 0
+      if (stats.pool === "visible" && stats.hidden_streak >= HIDDEN_STREAK_TO_ENTER) {
         stats.pool = "hidden"
-        stats.hiddenStreak = 0
+        stats.hidden_streak = 0
       }
     }
-    deviceStats.set(deviceId, stats)
-    console.log(`Device ${deviceId} -> pool: ${stats.pool} (visibleStreak: ${stats.visibleStreak}, hiddenStreak: ${stats.hiddenStreak})`)
+    await saveStats(stats)
+    console.log(`Device ${deviceId} -> pool: ${stats.pool} (visibleStreak: ${stats.visible_streak}, hiddenStreak: ${stats.hidden_streak})`)
   })
 
   socket.on("disconnect", () => {
@@ -121,10 +146,10 @@ io.on("connection", (socket) => {
     if (waiting.hidden && waiting.hidden.id === socket.id) waiting.hidden = null
   })
 
-  socket.on("skip", ({ room }) => {
+  socket.on("skip", async ({ room }) => {
     socket.to(room).emit("strangerLeft")
     socket.leave(room)
-    const pool = getPool(socket.deviceId)
+    const pool = await getPool(socket.deviceId)
     waiting[pool] = socket
     socket.emit("waiting")
   })
