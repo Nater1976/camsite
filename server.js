@@ -47,25 +47,41 @@ const io = new Server(server, {
   transports: ["websocket", "polling"]
 })
 
-let waitingUser = null
+// Two separate waiting lines so people are only matched with others in the same pool
+const waiting = { visible: null, hidden: null }
+
+// Per-device (not per-account, since there are no logins yet) face-visibility history.
+// Lives in memory for now, so it resets on server restarts/redeploys.
+const deviceStats = new Map() // deviceId -> { pool, hiddenStreak, visibleStreak }
+
+const HIDDEN_STREAK_TO_ENTER = 5   // connections hiding face in a row before moving to the hidden pool
+const VISIBLE_STREAK_TO_RETURN = 12 // connections showing face in a row before moving back to visible
+
+function getPool(deviceId) {
+  const stats = deviceStats.get(deviceId)
+  return stats ? stats.pool : "visible"
+}
 
 io.on("connection", (socket) => {
   console.log("User connected:", socket.id)
 
-  socket.on("findStranger", () => {
-    if (waitingUser && waitingUser.id !== socket.id) {
-      const stranger = waitingUser
-      waitingUser = null
+  socket.on("findStranger", ({ deviceId } = {}) => {
+    socket.deviceId = deviceId
+    const pool = getPool(deviceId)
+    const candidate = waiting[pool]
+    if (candidate && candidate.id !== socket.id) {
+      waiting[pool] = null
+      const stranger = candidate
       const room = socket.id + "#" + stranger.id
       socket.join(room)
       stranger.join(room)
       socket.emit("matched", { room, isInitiator: true })
       stranger.emit("matched", { room, isInitiator: false })
-      console.log("Matched:", socket.id, "with", stranger.id)
+      console.log("Matched:", socket.id, "with", stranger.id, "in pool:", pool)
     } else {
-      waitingUser = socket
+      waiting[pool] = socket
       socket.emit("waiting")
-      console.log("Waiting:", socket.id)
+      console.log("Waiting:", socket.id, "in pool:", pool)
     }
   })
 
@@ -77,17 +93,39 @@ io.on("connection", (socket) => {
     socket.to(room).emit("message", { text })
   })
 
+  socket.on("callEnded", ({ deviceId, faceVisible }) => {
+    if (!deviceId) return
+    const stats = deviceStats.get(deviceId) || { pool: "visible", hiddenStreak: 0, visibleStreak: 0 }
+    if (faceVisible) {
+      stats.visibleStreak += 1
+      stats.hiddenStreak = 0
+      if (stats.pool === "hidden" && stats.visibleStreak >= VISIBLE_STREAK_TO_RETURN) {
+        stats.pool = "visible"
+        stats.visibleStreak = 0
+      }
+    } else {
+      stats.hiddenStreak += 1
+      stats.visibleStreak = 0
+      if (stats.pool === "visible" && stats.hiddenStreak >= HIDDEN_STREAK_TO_ENTER) {
+        stats.pool = "hidden"
+        stats.hiddenStreak = 0
+      }
+    }
+    deviceStats.set(deviceId, stats)
+    console.log(`Device ${deviceId} -> pool: ${stats.pool} (visibleStreak: ${stats.visibleStreak}, hiddenStreak: ${stats.hiddenStreak})`)
+  })
+
   socket.on("disconnect", () => {
     console.log("User disconnected:", socket.id)
-    if (waitingUser && waitingUser.id === socket.id) {
-      waitingUser = null
-    }
+    if (waiting.visible && waiting.visible.id === socket.id) waiting.visible = null
+    if (waiting.hidden && waiting.hidden.id === socket.id) waiting.hidden = null
   })
 
   socket.on("skip", ({ room }) => {
     socket.to(room).emit("strangerLeft")
     socket.leave(room)
-    waitingUser = socket
+    const pool = getPool(socket.deviceId)
+    waiting[pool] = socket
     socket.emit("waiting")
   })
 })
